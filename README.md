@@ -116,8 +116,10 @@ TLS).
 With any of the four deployment settings below missing, the Vercel site serves
 a public, read-only static preview of the CLRS graph and its minimum spanning
 tree. No database or login is needed for this preview; planner API requests are
-disabled. Add all four settings and redeploy to switch to the interactive,
-authenticated planner with PostgreSQL persistence.
+disabled. The root and login URLs redirect to `/planner`; the preview also has
+static Dashboard, Run History, About, API Reference, and Monitoring pages. Add
+all four settings and redeploy to switch to the interactive, authenticated
+planner with PostgreSQL persistence.
 
 1. Create a PostgreSQL database with a provider reachable from Vercel. The app
    creates its schema and seeds the CLRS sample graph on the first request.

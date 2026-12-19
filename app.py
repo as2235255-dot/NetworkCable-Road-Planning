@@ -45,9 +45,13 @@ main{max-width:1050px;margin:0 auto;padding:32px 20px}
 .eyebrow{color:#c4a9ff;text-transform:uppercase;letter-spacing:.12em;font-size:.8rem}
 h1,h2{line-height:1.2}h1{font-size:clamp(2rem,5vw,3.2rem);margin:.3em 0}
 h2{color:#d9ccff}.muted{color:#b5aac6}
+.site-nav{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 24px}
+.site-nav a{color:#fff;background:#30234a;padding:8px 12px;border-radius:6px;
+text-decoration:none}.site-nav a[aria-current="page"]{background:#6544a6}
 .notice,.panel{background:#191923;border:1px solid #514176;border-radius:12px;
 padding:20px;margin:18px 0}
 .notice{border-color:#a78347;background:#292217}
+.page[hidden]{display:none}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
 .metric{font-size:1.8rem;font-weight:700;color:#d9ccff}
 .graph{width:100%;height:auto;background:#111119;border-radius:8px}
@@ -60,12 +64,21 @@ border-bottom:1px solid #383047}.tag{color:#c4a9ff}
 footer{color:#b5aac6;margin:24px 0}
 </style></head><body><main>
 <p class="eyebrow">Network Cable / Road Planner</p>
+<nav class="site-nav" aria-label="Main navigation">
+<a href="/planner" data-nav="/planner">Planner</a>
+<a href="/dashboard" data-nav="/dashboard">Dashboard</a>
+<a href="/history" data-nav="/history">Run history</a>
+<a href="/about" data-nav="/about">About</a>
+<a href="/api-docs" data-nav="/api-docs">API reference</a>
+<a href="/monitoring" data-nav="/monitoring">Monitoring</a>
+</nav>
+<aside class="notice"><strong>Static demo mode</strong><br>
+This is a read-only sample preview. Add Vercel environment variables and
+redeploy to enable the interactive planner, accounts, and saved history.</aside>
+<section class="page" data-page="/planner">
 <h1>Minimum-cost network demo</h1>
 <p class="muted">A read-only preview of the CLRS sample graph. Both algorithms
 find a minimum spanning tree with total cost 37.</p>
-<aside class="notice"><strong>Static demo mode</strong><br>
-The interactive planner and saved history are not configured yet. Add the
-Vercel environment variables and redeploy to enable them.</aside>
 <section class="panel"><h2>Sample network</h2>
 <svg class="graph" viewBox="0 0 760 390" role="img"
 aria-label="Nine-node weighted graph with minimum spanning tree edges highlighted">
@@ -114,7 +127,61 @@ aria-label="Nine-node weighted graph with minimum spanning tree edges highlighte
 <tr><td>f</td><td>c</td><td>4</td></tr><tr><td>c</td><td>i</td><td>2</td></tr>
 <tr><td>c</td><td>d</td><td>7</td></tr><tr><td>d</td><td>e</td><td>9</td></tr>
 </tbody></table></section>
+</section>
+<section class="page" data-page="/dashboard" hidden>
+<h1>Dashboard</h1><p class="muted">Overview of the built-in sample network.</p>
+<div class="grid">
+<section class="panel"><h2>Locations</h2><div class="metric">9</div></section>
+<section class="panel"><h2>Candidate connections</h2><div class="metric">14</div></section>
+<section class="panel"><h2>Minimum network cost</h2><div class="metric">37</div></section>
+<section class="panel"><h2>Components</h2><div class="metric">1</div></section>
+</div><p class="muted">This preview uses sample data only; it has no account or database.</p>
+</section>
+<section class="page" data-page="/history" hidden>
+<h1>Run history</h1><p class="muted">Example results for the CLRS sample graph.</p>
+<section class="panel"><table><thead><tr><th>Algorithm</th><th>Cost</th>
+<th>Selected connections</th><th>Status</th></tr></thead><tbody>
+<tr><td>Kruskal</td><td>37</td><td>8</td><td>Sample result</td></tr>
+<tr><td>Prim</td><td>37</td><td>8</td><td>Sample result</td></tr>
+</tbody></table></section>
+<p class="muted">Persistent run history becomes available after PostgreSQL is configured.</p>
+</section>
+<section class="page" data-page="/about" hidden>
+<h1>About the planner</h1><section class="panel">
+<h2>Minimum spanning trees</h2>
+<p>Locations are vertices and candidate cable or road links are weighted edges.
+Prim grows a tree from a starting location. Kruskal adds the least-cost links
+that join separate components.</p>
+<h2>Static preview</h2>
+<p>The highlighted links form a minimum spanning tree with total cost 37.
+This read-only preview needs no sign-in or database.</p></section>
+</section>
+<section class="page" data-page="/api-docs" hidden>
+<h1>API reference</h1><section class="panel">
+<p>The backend API is disabled in static demo mode. Configure the Vercel
+environment and redeploy to enable authenticated planner requests.</p>
+<table><thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead><tbody>
+<tr><td><code>GET /api/health</code></td><td>Database connectivity</td></tr>
+<tr><td><code>GET /api/graph</code></td><td>Read saved network</td></tr>
+<tr><td><code>POST /api/run</code></td><td>Run an algorithm and save its result</td></tr>
+<tr><td><code>GET /api/history</code></td><td>Read saved algorithm runs</td></tr>
+</tbody></table></section>
+</section>
+<section class="page" data-page="/monitoring" hidden>
+<h1>Monitoring</h1><section class="panel">
+<p>Monitoring metrics require the configured planner backend. No live requests
+or database metrics are collected in this static preview.</p>
+<p class="muted">The local Docker Compose setup includes Prometheus for full
+monitoring.</p></section>
+</section>
 <footer>Preview data only. No account, database, or persistent storage is used.</footer>
+<script>
+const route=location.pathname;
+document.querySelectorAll(".page").forEach(page=>page.hidden=page.dataset.page!==route);
+document.querySelectorAll("[data-nav]").forEach(link=>{
+  if(link.dataset.nav===route)link.setAttribute("aria-current","page");
+});
+</script>
 </main></body></html>"""
 
 
@@ -169,6 +236,16 @@ def _static_demo_response(
     environ: dict[str, Any], start_response: Any
 ) -> list[bytes]:
     path = str(environ.get("PATH_INFO", "/"))
+    if path in {"/", "/login", "/welcome"}:
+        start_response(
+            "302 Found",
+            [
+                ("Location", "/planner"),
+                ("Content-Length", "0"),
+                ("Cache-Control", "no-store"),
+            ],
+        )
+        return [b""]
     if path in _STATIC_DEMO_PATHS:
         body = STATIC_DEMO_PAGE.encode()
         start_response(

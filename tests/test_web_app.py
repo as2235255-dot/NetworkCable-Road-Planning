@@ -265,21 +265,28 @@ def test_vercel_serves_read_only_static_demo_without_deployment_settings(
             "wsgi.input": BytesIO(),
         }
         status = ""
+        headers: list[tuple[str, str]] = []
 
         def start_response(
-            response_status: str, headers: list[tuple[str, str]]
+            response_status: str, response_headers: list[tuple[str, str]]
         ) -> None:
-            nonlocal status
+            nonlocal status, headers
             status = response_status
+            headers = response_headers
 
         body = b"".join(vercel_app(environ, start_response))
-        return status, body
+        return status, headers, body
 
-    homepage_status, homepage_body = request("/")
-    assert homepage_status == "200 OK"
-    assert b"Static demo mode" in homepage_body
-    assert b"total cost 37" in homepage_body
+    redirect_status, redirect_headers, _ = request("/")
+    assert redirect_status == "302 Found"
+    assert ("Location", "/planner") in redirect_headers
 
-    api_status, api_body = request("/api/health")
+    planner_status, _, planner_body = request("/planner")
+    assert planner_status == "200 OK"
+    assert b"Static demo mode" in planner_body
+    assert b"total cost 37" in planner_body
+    assert b'href="/dashboard"' in planner_body
+
+    api_status, _, api_body = request("/api/health")
     assert api_status == "503 Service Unavailable"
     assert b"Interactive planner APIs are disabled" in api_body
