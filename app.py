@@ -16,6 +16,106 @@ import psycopg
 from web_app import LOGIN_SESSIONS, PlannerHandler, initialize_store
 
 _initialization_lock = Lock()
+_REQUIRED_SETTINGS = (
+    "DATABASE_URL",
+    "DEMO_LOGIN_EMAIL",
+    "DEMO_LOGIN_PASSWORD",
+    "SESSION_SECRET",
+)
+_STATIC_DEMO_PATHS = {
+    "/",
+    "/login",
+    "/welcome",
+    "/dashboard",
+    "/planner",
+    "/history",
+    "/about",
+    "/api-docs",
+    "/monitoring",
+}
+
+STATIC_DEMO_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Network Planner · Static Demo</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101018;color:#eeeaf7;
+font:16px system-ui,sans-serif;line-height:1.55}
+main{max-width:1050px;margin:0 auto;padding:32px 20px}
+.eyebrow{color:#c4a9ff;text-transform:uppercase;letter-spacing:.12em;font-size:.8rem}
+h1,h2{line-height:1.2}h1{font-size:clamp(2rem,5vw,3.2rem);margin:.3em 0}
+h2{color:#d9ccff}.muted{color:#b5aac6}
+.notice,.panel{background:#191923;border:1px solid #514176;border-radius:12px;
+padding:20px;margin:18px 0}
+.notice{border-color:#a78347;background:#292217}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+.metric{font-size:1.8rem;font-weight:700;color:#d9ccff}
+.graph{width:100%;height:auto;background:#111119;border-radius:8px}
+.edge{stroke:#655d70;stroke-width:3}.tree{stroke:#a78bfa;stroke-width:6}
+.weight{fill:#eeeaf7;font-size:14px;text-anchor:middle}
+.node{fill:#6544a6;stroke:#e8ddff;stroke-width:2}
+.node-label{fill:white;font-size:13px;text-anchor:middle;dominant-baseline:middle}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:9px;
+border-bottom:1px solid #383047}.tag{color:#c4a9ff}
+footer{color:#b5aac6;margin:24px 0}
+</style></head><body><main>
+<p class="eyebrow">Network Cable / Road Planner</p>
+<h1>Minimum-cost network demo</h1>
+<p class="muted">A read-only preview of the CLRS sample graph. Both algorithms
+find a minimum spanning tree with total cost 37.</p>
+<aside class="notice"><strong>Static demo mode</strong><br>
+The interactive planner and saved history are not configured yet. Add the
+Vercel environment variables and redeploy to enable them.</aside>
+<section class="panel"><h2>Sample network</h2>
+<svg class="graph" viewBox="0 0 760 390" role="img"
+aria-label="Nine-node weighted graph with minimum spanning tree edges highlighted">
+<g class="edge">
+<line x1="90" y1="155" x2="225" y2="75"/><line x1="90" y1="155" x2="170" y2="290"/>
+<line x1="225" y1="75" x2="385" y2="75"/><line x1="225" y1="75" x2="170" y2="290"/>
+<line x1="385" y1="75" x2="535" y2="100"/><line x1="385" y1="75" x2="500" y2="275"/>
+<line x1="385" y1="75" x2="350" y2="190"/><line x1="535" y1="100" x2="675" y2="205"/>
+<line x1="535" y1="100" x2="500" y2="275"/><line x1="675" y1="205" x2="500" y2="275"/>
+<line x1="500" y1="275" x2="350" y2="315"/><line x1="350" y1="315" x2="170" y2="290"/>
+<line x1="350" y1="315" x2="350" y2="190"/><line x1="170" y1="290" x2="350" y2="190"/>
+</g>
+<g class="tree">
+<line x1="90" y1="155" x2="225" y2="75"/><line x1="90" y1="155" x2="170" y2="290"/>
+<line x1="385" y1="75" x2="535" y2="100"/><line x1="385" y1="75" x2="500" y2="275"/>
+<line x1="385" y1="75" x2="350" y2="190"/><line x1="535" y1="100" x2="675" y2="205"/>
+<line x1="500" y1="275" x2="350" y2="315"/><line x1="350" y1="315" x2="170" y2="290"/>
+</g>
+<g class="weight">
+<text x="155" y="106">4</text><text x="117" y="228">8</text><text x="305" y="65">8</text>
+<text x="190" y="193">11</text><text x="460" y="80">7</text><text x="450" y="172">4</text>
+<text x="365" y="137">2</text><text x="610" y="145">9</text><text x="515" y="187">14</text>
+<text x="585" y="247">10</text><text x="425" y="306">2</text><text x="260" y="310">1</text>
+<text x="360" y="265">6</text><text x="260" y="234">7</text>
+</g>
+<g><circle class="node" cx="90" cy="155" r="20"/><circle class="node" cx="225" cy="75" r="20"/>
+<circle class="node" cx="385" cy="75" r="20"/><circle class="node" cx="535" cy="100" r="20"/>
+<circle class="node" cx="675" cy="205" r="20"/><circle class="node" cx="500" cy="275" r="20"/>
+<circle class="node" cx="350" cy="315" r="20"/><circle class="node" cx="170" cy="290" r="20"/>
+<circle class="node" cx="350" cy="190" r="20"/></g>
+<g class="node-label"><text x="90" y="155">a</text><text x="225" y="75">b</text>
+<text x="385" y="75">c</text><text x="535" y="100">d</text><text x="675" y="205">e</text>
+<text x="500" y="275">f</text><text x="350" y="315">g</text><text x="170" y="290">h</text>
+<text x="350" y="190">i</text></g></svg>
+<p class="muted"><span class="tag">Purple edges</span> are the selected minimum spanning tree.</p>
+</section>
+<div class="grid"><section class="panel"><h2>Kruskal</h2>
+<div class="metric">37</div><p class="muted">8 selected connections · 1 component</p>
+</section><section class="panel"><h2>Prim</h2>
+<div class="metric">37</div><p class="muted">8 selected connections · 1 component</p>
+</section></div>
+<section class="panel"><h2>Selected connections</h2>
+<table><thead><tr><th>From</th><th>To</th><th>Weight</th></tr></thead><tbody>
+<tr><td>a</td><td>b</td><td>4</td></tr><tr><td>a</td><td>h</td><td>8</td></tr>
+<tr><td>h</td><td>g</td><td>1</td></tr><tr><td>g</td><td>f</td><td>2</td></tr>
+<tr><td>f</td><td>c</td><td>4</td></tr><tr><td>c</td><td>i</td><td>2</td></tr>
+<tr><td>c</td><td>d</td><td>7</td></tr><tr><td>d</td><td>e</td><td>9</td></tr>
+</tbody></table></section>
+<footer>Preview data only. No account, database, or persistent storage is used.</footer>
+</main></body></html>"""
 
 
 class WSGIPlannerHandler(PlannerHandler):
@@ -35,13 +135,7 @@ def _ensure_store() -> None:
     if PlannerHandler.store is not None:
         return
 
-    required = (
-        "DATABASE_URL",
-        "DEMO_LOGIN_EMAIL",
-        "DEMO_LOGIN_PASSWORD",
-        "SESSION_SECRET",
-    )
-    missing = [name for name in required if not os.getenv(name)]
+    missing = [name for name in _REQUIRED_SETTINGS if not os.getenv(name)]
     if missing:
         raise RuntimeError(
             "Set the required Vercel environment variables: " + ", ".join(missing)
@@ -71,8 +165,46 @@ def _error_response(
     return [body]
 
 
+def _static_demo_response(
+    environ: dict[str, Any], start_response: Any
+) -> list[bytes]:
+    path = str(environ.get("PATH_INFO", "/"))
+    if path in _STATIC_DEMO_PATHS:
+        body = STATIC_DEMO_PAGE.encode()
+        start_response(
+            "200 OK",
+            [
+                ("Content-Type", "text/html; charset=utf-8"),
+                ("Content-Length", str(len(body))),
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+        )
+        return [body]
+    return _error_response(
+        start_response,
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        "Interactive planner APIs are disabled until deployment settings are configured.",
+    )
+
+
 def app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
     """Dispatch a WSGI request through the existing planner HTTP routes."""
+    method = str(environ.get("REQUEST_METHOD", "GET")).upper()
+    if method not in {"GET", "POST"}:
+        return _error_response(
+            start_response, HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed."
+        )
+
+    if any(not os.getenv(name) for name in _REQUIRED_SETTINGS):
+        if method == "GET":
+            return _static_demo_response(environ, start_response)
+        return _error_response(
+            start_response,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            "Interactive planner APIs are disabled until deployment settings are configured.",
+        )
+
     try:
         _ensure_store()
     except RuntimeError as error:
@@ -85,12 +217,6 @@ def app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
             start_response,
             HTTPStatus.SERVICE_UNAVAILABLE,
             "PostgreSQL is unavailable. Check DATABASE_URL and the database provider.",
-        )
-
-    method = str(environ.get("REQUEST_METHOD", "GET")).upper()
-    if method not in {"GET", "POST"}:
-        return _error_response(
-            start_response, HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed."
         )
 
     try:

@@ -197,6 +197,10 @@ def test_vercel_wsgi_entrypoint_serves_login_and_authenticated_pages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(PlannerHandler, "store", FakeStore())
+    monkeypatch.setenv("DATABASE_URL", "postgresql://test.invalid/planner")
+    monkeypatch.setenv("DEMO_LOGIN_EMAIL", DEMO_LOGIN_EMAIL)
+    monkeypatch.setenv("DEMO_LOGIN_PASSWORD", DEMO_LOGIN_PASSWORD)
+    monkeypatch.setenv("SESSION_SECRET", "test-session-secret-with-32-bytes!!")
 
     def request(path: str, method: str = "GET", body: bytes = b"", cookie: str = ""):
         environ = {
@@ -239,3 +243,43 @@ def test_vercel_wsgi_entrypoint_serves_login_and_authenticated_pages(
     assert login_status.startswith("200 ")
     assert planner_status.startswith("200 ")
     assert b"Network Cable / Road Planner" in planner_body
+
+
+def test_vercel_serves_read_only_static_demo_without_deployment_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(PlannerHandler, "store", None)
+    for name in (
+        "DATABASE_URL",
+        "DEMO_LOGIN_EMAIL",
+        "DEMO_LOGIN_PASSWORD",
+        "SESSION_SECRET",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    def request(path: str, method: str = "GET"):
+        environ = {
+            "REQUEST_METHOD": method,
+            "PATH_INFO": path,
+            "CONTENT_LENGTH": "0",
+            "wsgi.input": BytesIO(),
+        }
+        status = ""
+
+        def start_response(
+            response_status: str, headers: list[tuple[str, str]]
+        ) -> None:
+            nonlocal status
+            status = response_status
+
+        body = b"".join(vercel_app(environ, start_response))
+        return status, body
+
+    homepage_status, homepage_body = request("/")
+    assert homepage_status == "200 OK"
+    assert b"Static demo mode" in homepage_body
+    assert b"total cost 37" in homepage_body
+
+    api_status, api_body = request("/api/health")
+    assert api_status == "503 Service Unavailable"
+    assert b"Interactive planner APIs are disabled" in api_body

@@ -113,6 +113,12 @@ long-running Prometheus service, so use a hosted PostgreSQL provider and its
 connection URL (prefer its serverless/pooled URL when available and require
 TLS).
 
+With any of the four deployment settings below missing, the Vercel site serves
+a public, read-only static preview of the CLRS graph and its minimum spanning
+tree. No database or login is needed for this preview; planner API requests are
+disabled. Add all four settings and redeploy to switch to the interactive,
+authenticated planner with PostgreSQL persistence.
+
 1. Create a PostgreSQL database with a provider reachable from Vercel. The app
    creates its schema and seeds the CLRS sample graph on the first request.
 2. Import this repository into Vercel, using the repository root as the project
