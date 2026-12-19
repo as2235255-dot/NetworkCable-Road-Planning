@@ -6,17 +6,23 @@ The desktop Tkinter interface remains available via ``python main.py``.
 
 from __future__ import annotations
 
+import hmac
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
+from threading import Lock
+from time import perf_counter
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import psycopg
 
-from dataclasses import asdict
 from analysis.benchmark import benchmark_node_counts
 from analysis.metrics import calculate_domain_cost, savings_report
 from core.generator import generate_random_graph
@@ -26,8 +32,400 @@ from core.prim import Prim
 from data.postgres_storage import DEFAULT_DATABASE_URL, PostgresStore
 from data.storage import graph_from_csv, graph_from_dict, graph_to_csv, graph_to_dict, load_json
 
-HOST = "127.0.0.1"
-PORT = 8765
+HOST = os.getenv("PLANNER_HOST", "127.0.0.1")
+PORT = int(os.getenv("PLANNER_PORT", "8765"))
+DEMO_LOGIN_EMAIL = os.getenv("DEMO_LOGIN_EMAIL", "demo@planner.local")
+DEMO_LOGIN_PASSWORD = os.getenv("DEMO_LOGIN_PASSWORD", "planner-demo")
+SESSION_TTL_SECONDS = 8 * 60 * 60
+
+
+class DemoLoginSessions:
+    """Keep short-lived local demo sessions in memory."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._sessions: dict[str, tuple[str, float]] = {}
+
+    def create(self, email: str) -> str:
+        token = secrets.token_urlsafe(32)
+        expires_at = time.time() + SESSION_TTL_SECONDS
+        with self._lock:
+            self._sessions = {
+                session: data
+                for session, data in self._sessions.items()
+                if data[1] > time.time()
+            }
+            self._sessions[token] = (email, expires_at)
+        return token
+
+    def get_email(self, token: str | None) -> str | None:
+        if token is None:
+            return None
+        with self._lock:
+            session = self._sessions.get(token)
+            if session is None:
+                return None
+            email, expires_at = session
+            if expires_at <= time.time():
+                del self._sessions[token]
+                return None
+            return email
+
+    def revoke(self, token: str | None) -> None:
+        if token is not None:
+            with self._lock:
+                self._sessions.pop(token, None)
+
+
+LOGIN_SESSIONS = DemoLoginSessions()
+
+
+class PlannerMetrics:
+    """Small Prometheus text exporter for the planner service."""
+
+    _buckets = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._requests: dict[tuple[str, str, int], int] = {}
+        self._durations: dict[tuple[str, str], list[float]] = {}
+        self._algorithms: dict[str, int] = {}
+        self._node_count = 0
+        self._edge_count = 0
+        self._database_up = 0
+
+    @staticmethod
+    def _route(path: str) -> str:
+        known_routes = {
+            "/",
+            "/planner",
+            "/dashboard",
+            "/history",
+            "/about",
+            "/api-docs",
+            "/monitoring",
+            "/metrics",
+            "/api/login",
+            "/api/logout",
+            "/api/session",
+            "/api/health",
+            "/api/graph",
+            "/api/export/csv",
+            "/api/history",
+            "/api/node",
+            "/api/edge",
+            "/api/remove-node",
+            "/api/remove-edge",
+            "/api/sample",
+            "/api/graph/import",
+            "/api/graph/import-csv",
+            "/api/random",
+            "/api/run",
+            "/api/compare",
+            "/api/benchmark",
+        }
+        return path if path in known_routes else "other"
+
+    def observe_request(
+        self, method: str, path: str, status: int, duration_seconds: float
+    ) -> None:
+        key = (method if method in {"GET", "POST"} else "OTHER", self._route(path), status)
+        duration_key = (key[0], key[1])
+        with self._lock:
+            self._requests[key] = self._requests.get(key, 0) + 1
+            samples = self._durations.setdefault(
+                duration_key, [0.0, 0.0, *([0] * len(self._buckets))]
+            )
+            samples[0] += 1
+            samples[1] += duration_seconds
+            for index, boundary in enumerate(self._buckets):
+                if duration_seconds <= boundary:
+                    samples[index + 2] += 1
+
+    def set_graph_size(self, node_count: int, edge_count: int) -> None:
+        with self._lock:
+            self._node_count = node_count
+            self._edge_count = edge_count
+
+    def set_database_up(self, is_up: bool) -> None:
+        with self._lock:
+            self._database_up = int(is_up)
+
+    def record_algorithm(self, algorithm: str) -> None:
+        with self._lock:
+            self._algorithms[algorithm] = self._algorithms.get(algorithm, 0) + 1
+
+    def render(self) -> str:
+        with self._lock:
+            requests = dict(self._requests)
+            durations = {key: values.copy() for key, values in self._durations.items()}
+            algorithms = dict(self._algorithms)
+            node_count = self._node_count
+            edge_count = self._edge_count
+            database_up = self._database_up
+
+        lines = [
+            "# HELP planner_http_requests_total Total HTTP requests handled.",
+            "# TYPE planner_http_requests_total counter",
+        ]
+        for (method, route, status), count in sorted(requests.items()):
+            lines.append(
+                f'planner_http_requests_total{{method="{method}",route="{route}",status="{status}"}} {count}'
+            )
+        lines.extend(
+            [
+                "# HELP planner_http_request_duration_seconds HTTP request duration.",
+                "# TYPE planner_http_request_duration_seconds histogram",
+            ]
+        )
+        for (method, route), values in sorted(durations.items()):
+            for index, boundary in enumerate(self._buckets):
+                lines.append(
+                    f'planner_http_request_duration_seconds_bucket{{method="{method}",route="{route}",le="{boundary:g}"}} {int(values[index + 2])}'
+                )
+            lines.append(
+                f'planner_http_request_duration_seconds_bucket{{method="{method}",route="{route}",le="+Inf"}} {int(values[0])}'
+            )
+            lines.append(
+                f'planner_http_request_duration_seconds_sum{{method="{method}",route="{route}"}} {values[1]:.9g}'
+            )
+            lines.append(
+                f'planner_http_request_duration_seconds_count{{method="{method}",route="{route}"}} {int(values[0])}'
+            )
+        lines.extend(
+            [
+                "# HELP planner_algorithm_runs_total Successful MST algorithm runs.",
+                "# TYPE planner_algorithm_runs_total counter",
+            ]
+        )
+        for algorithm, count in sorted(algorithms.items()):
+            lines.append(
+                f'planner_algorithm_runs_total{{algorithm="{algorithm}"}} {count}'
+            )
+        lines.extend(
+            [
+                "# HELP planner_graph_nodes Current number of graph nodes.",
+                "# TYPE planner_graph_nodes gauge",
+                f"planner_graph_nodes {node_count}",
+                "# HELP planner_graph_edges Current number of graph edges.",
+                "# TYPE planner_graph_edges gauge",
+                f"planner_graph_edges {edge_count}",
+                "# HELP planner_database_up PostgreSQL availability (1=up, 0=down).",
+                "# TYPE planner_database_up gauge",
+                f"planner_database_up {database_up}",
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
+
+METRICS = PlannerMetrics()
+
+SITE_NAV = """
+<nav class="site-nav" aria-label="Main navigation">
+  <a href="/welcome">Home</a><a href="/dashboard">My workspace</a>
+  <a href="/planner">Planner</a>
+  <a href="/history">Run history</a>
+  <a href="/about">About</a><a href="/api-docs">API</a>
+  <a href="/monitoring">Monitoring</a>
+  <span id="sessionUser" class="session-user" aria-live="polite"></span>
+  <button id="signOut" class="nav-logout" type="button">Sign out</button>
+</nav>
+<script>
+fetch('/api/session').then(response=>response.ok?response.json():null).then(session=>{
+  if(session)document.getElementById('sessionUser').textContent=session.email;
+}).catch(()=>{});
+document.getElementById('signOut').addEventListener('click',async()=>{
+  const button=document.getElementById('signOut'),user=document.getElementById('sessionUser');
+  button.disabled=true;
+  try{
+    const response=await fetch('/api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    if(!response.ok)throw Error('Please try signing out again.');
+    window.location.assign('/login');
+  }catch(error){user.textContent=error.message;button.disabled=false;}
+});
+</script>
+"""
+
+STATIC_PAGE_STYLE = """
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101018;color:#eeeaf7;font:16px system-ui,sans-serif}
+header{padding:18px max(20px,calc((100vw - 1100px)/2));background:#0d0d16;border-bottom:1px solid #514176}
+header h1{margin:0 0 12px;font-size:22px}.site-nav{display:flex;flex-wrap:wrap;gap:8px}
+.site-nav a,.button{color:#fff;background:#6544a6;padding:8px 12px;border-radius:6px;text-decoration:none}
+.site-nav .session-user{align-self:center;margin-left:auto;color:#d9ccff}
+.site-nav .nav-logout{background:#30234a;color:#eeeaf7}
+main{max-width:1100px;margin:32px auto;padding:0 20px}section,.card{background:#191923;border:1px solid #514176;border-radius:10px;padding:20px;margin:14px 0}
+h2{color:#d9ccff}a{color:#c4a9ff}button{background:#6544a6;color:#fff;border:0;border-radius:5px;padding:8px 12px}
+table{border-collapse:collapse;width:100%;margin-top:12px}th,td{text-align:left;padding:9px;border-bottom:1px solid #383047}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}.value{font-size:1.6rem;font-weight:700}
+.muted{color:#b5aac6}pre,code{background:#111119;padding:3px 6px;border-radius:4px}pre{padding:14px;overflow:auto}
+</style>
+"""
+
+
+def static_page(title: str, body: str) -> str:
+    """Wrap a static page body in the shared site navigation and layout."""
+    return (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{title} · Network Planner</title>{STATIC_PAGE_STYLE}</head><body>"
+        f"<header><h1>Network Cable / Road Planner</h1>{SITE_NAV}</header>"
+        f"<main>{body}</main></body></html>"
+    )
+
+
+LOGIN_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Network Planner</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;
+background:radial-gradient(circle at 20% 20%,#2b1f45,#101018 55%);color:#eeeaf7;
+font:16px system-ui,sans-serif}.login{width:min(92vw,440px);padding:32px;
+background:#191923;border:1px solid #514176;border-radius:14px;box-shadow:0 20px 70px #0008}
+h1{font-size:1.55rem;margin:0 0 8px}p{color:#b5aac6;line-height:1.5}
+label{display:block;margin:18px 0 6px}input{width:100%;padding:12px;border-radius:7px;
+border:1px solid #6d5b87;background:#101018;color:#fff;font:inherit}
+input:focus{outline:2px solid #a78bfa}button{width:100%;margin-top:22px;padding:12px;
+background:#7956bd;color:white;border:0;border-radius:7px;font:inherit;font-weight:650;cursor:pointer}
+button:disabled{opacity:.6;cursor:wait}.error{min-height:1.5em;color:#ff9797}
+.eyebrow{color:#c4a9ff;text-transform:uppercase;letter-spacing:.12em;font-size:.75rem}
+</style></head><body><main class="login">
+<p class="eyebrow">Network Cable / Road Planner</p>
+<h1>Welcome back</h1>
+<p>Sign in to design a network, compare lower-cost routes, and continue where your planning data is saved.</p>
+<form id="loginForm">
+  <label for="email">Demo account email</label>
+  <input id="email" name="email" type="email" autocomplete="username" required autofocus>
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <p id="loginError" class="error" role="alert" aria-live="polite"></p>
+  <button id="loginButton" type="submit">Enter your workspace</button>
+</form>
+<p>Local demo access only. Credentials are configured for this installation.</p>
+<script>
+document.getElementById('loginForm').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const button=document.getElementById('loginButton'),error=document.getElementById('loginError');
+  button.disabled=true;error.textContent='';
+  try{
+    const response=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({email:document.getElementById('email').value,
+        password:document.getElementById('password').value})});
+    const result=await response.json();
+    if(!response.ok)throw Error(result.error||'Unable to sign in.');
+    window.location.assign('/dashboard');
+  }catch(e){error.textContent=e.message;button.disabled=false;}
+});
+</script></main></body></html>"""
+
+
+STATIC_PAGES = {
+    "/welcome": static_page(
+        "Home",
+        """
+        <section><p class="muted">Your network planning workspace</p>
+        <h2>Plan a reliable, lower-cost network.</h2>
+        <p>Start by adding locations and possible links. The planner compares complete network designs and saves your work automatically.</p>
+        <p><a class="button" href="/planner">Continue planning</a>
+        <a class="button" href="/history">Review saved results</a></p></section>
+        <div class="grid">
+          <section><h2>Design</h2><p>Create locations, roads, and cable connections with cost and terrain penalties.</p></section>
+          <section><h2>Optimize</h2><p>Compare both minimum-spanning-forest algorithms with step logs and benchmark data.</p></section>
+          <section><h2>Observe</h2><p>Inspect saved runs and scrape service metrics from the Prometheus endpoint.</p></section>
+        </div>
+        """,
+    ),
+    "/dashboard": static_page(
+        "Dashboard",
+        """
+        <h2>Your planning workspace</h2>
+        <p id="welcomeMessage" class="muted">Loading your saved workspace…</p>
+        <section><h3>What would you like to do?</h3>
+        <p><a class="button" href="/planner">Open network planner</a>
+        <a class="button" href="/history">View past comparisons</a></p></section>
+        <h2>Your network at a glance</h2><p class="muted">Current plan and saved results.</p>
+        <div class="grid"><section><div>Database</div><div class="value" id="db">Checking…</div></section>
+        <section><div>Graph locations</div><div class="value" id="nodes">—</div></section>
+        <section><div>Graph connections</div><div class="value" id="edges">—</div></section>
+        <section><div>Latest saved run</div><div class="value" id="latest">—</div></section></div>
+        <p id="dashboardError" class="muted"></p>
+        <script>
+        Promise.all([fetch('/api/session'),fetch('/api/health'),fetch('/api/graph'),fetch('/api/history?limit=1')])
+          .then(async responses=>{if(responses.some(r=>!r.ok))throw Error('One or more backend services are unavailable.');
+            const [session,health,graph,runs]=await Promise.all(responses.map(r=>r.json()));
+            document.getElementById('welcomeMessage').textContent=`Welcome, ${session.email}. Your latest network is ready.`;
+            document.getElementById('db').textContent=health.database;
+            document.getElementById('nodes').textContent=graph.nodes.length;
+            document.getElementById('edges').textContent=graph.edges.length;
+            document.getElementById('latest').textContent=runs.length?`${runs[0].algorithm} · ${Number(runs[0].total_cost).toFixed(2)}`:'No runs yet';
+          }).catch(e=>{document.getElementById('db').textContent='Unavailable';
+            document.getElementById('dashboardError').textContent=e.message;});
+        </script>
+        """,
+    ),
+    "/history": static_page(
+        "Run history",
+        """
+        <h2>Saved algorithm runs</h2><p class="muted">Records are read from PostgreSQL.</p>
+        <p><button id="refreshHistory">Refresh</button></p><p id="historyError" class="muted"></p>
+        <table><thead><tr><th>Run</th><th>Algorithm</th><th>Cost</th><th>Nodes / links</th><th>Components</th><th>Created</th></tr></thead>
+        <tbody id="historyRows"></tbody></table>
+        <script>
+        const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        async function loadHistory(){try{const r=await fetch('/api/history?limit=100');if(!r.ok)throw Error('Could not load PostgreSQL run history.');
+          const rows=await r.json();document.getElementById('historyRows').innerHTML=rows.map(x=>
+            `<tr><td>#${x.id}</td><td>${esc(x.algorithm)}</td><td>${Number(x.total_cost).toFixed(2)}</td>
+            <td>${x.node_count} / ${x.edge_count}</td><td>${x.component_count}</td>
+            <td>${esc(new Date(x.created_at).toLocaleString())}</td></tr>`).join('');
+          document.getElementById('historyError').textContent=rows.length?'':'No algorithm runs have been saved yet.';
+        }catch(e){document.getElementById('historyError').textContent=e.message;}}
+        document.getElementById('refreshHistory').addEventListener('click',loadHistory);loadHistory();
+        </script>
+        """,
+    ),
+    "/about": static_page(
+        "About",
+        """
+        <h2>About the planner</h2>
+        <section><p>This application helps explore cable and road network layouts by modeling locations as vertices and candidate connections as weighted edges.</p>
+        <h3>Optimization</h3><p>Prim grows a minimum-cost network from a starting location. Kruskal sorts available connections and joins components without forming cycles. Both return a minimum spanning forest when the graph is disconnected.</p>
+        <h3>Application flow</h3><p>Browser pages call the Python HTTP API; shared graph and algorithm modules perform validation and optimization; PostgreSQL stores the current graph and run history.</p>
+        <h3>Persistence</h3><p>Graph changes and run records are held in PostgreSQL's named Docker volume. JSON and CSV import/export are available in the planner.</p></section>
+        """,
+    ),
+    "/api-docs": static_page(
+        "API reference",
+        """
+        <h2>HTTP API reference</h2><p>JSON endpoints share the web application and PostgreSQL store.</p>
+        <table><thead><tr><th>Method / endpoint</th><th>Purpose</th></tr></thead><tbody>
+        <tr><td><code>POST /api/login</code>, <code>/api/logout</code></td><td>Sign in with the configured demo account or end a session</td></tr>
+        <tr><td><code>GET /api/session</code></td><td>Read the signed-in demo account</td></tr>
+        <tr><td><code>GET /api/health</code></td><td>PostgreSQL connectivity check</td></tr>
+        <tr><td><code>GET /api/graph</code></td><td>Read active nodes and connections</td></tr>
+        <tr><td><code>POST /api/node</code>, <code>/api/edge</code></td><td>Add a location or connection</td></tr>
+        <tr><td><code>POST /api/remove-node</code>, <code>/api/remove-edge</code></td><td>Remove graph data</td></tr>
+        <tr><td><code>POST /api/run</code>, <code>/api/compare</code></td><td>Run or compare MST algorithms; persist results</td></tr>
+        <tr><td><code>GET /api/history?limit=20</code></td><td>Read recent persisted runs (limit 1–100)</td></tr>
+        <tr><td><code>POST /api/random</code>, <code>/api/benchmark</code></td><td>Generate a graph or benchmark algorithms</td></tr>
+        <tr><td><code>POST /api/graph/import</code>, <code>/api/graph/import-csv</code></td><td>Import graph JSON or CSV</td></tr>
+        <tr><td><code>GET /api/export/csv</code></td><td>Export graph as CSV</td></tr></tbody></table>
+        """,
+    ),
+    "/monitoring": static_page(
+        "Monitoring",
+        """
+        <h2>Service observability</h2><p>The planner exposes Prometheus text metrics at
+        <a href="/metrics"><code>/metrics</code></a>. Metrics cover HTTP request counts and latency, algorithm runs,
+        current graph size, and PostgreSQL availability.</p>
+        <section><h3>Prometheus UI</h3><p>When started with Docker Compose, open
+        <a href="http://localhost:19090">http://localhost:19090</a> and query
+        <code>planner_http_requests_total</code>, <code>planner_algorithm_runs_total</code>,
+        or <code>planner_database_up</code>.</p>
+        <p>Prometheus is optional for using the planner; this page and the metrics endpoint remain available without it.</p></section>
+        """,
+    ),
+}
 
 PAGE = r"""<!doctype html>
 <html lang="en">
@@ -53,6 +451,7 @@ body{font:15px system-ui,sans-serif;margin:0;background:transparent;color:#eeeaf
 @keyframes planner-radar-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
 @keyframes planner-pulse-dot{0%,100%{box-shadow:0 0 .8em .2em rgba(139,92,246,.6)}50%{box-shadow:0 0 2em .5em rgba(139,92,246,1)}}
 header{position:relative;z-index:1;background:rgba(13,13,22,.86);color:white;padding:16px 24px;border-bottom:1px solid rgba(167,139,250,.35);backdrop-filter:blur(8px)}
+.site-nav{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.site-nav a{color:#eeeaf7;background:#30234a;padding:6px 10px;border-radius:5px;text-decoration:none}
 main{position:relative;z-index:1;max-width:1250px;margin:18px auto;padding:0 16px;display:grid;grid-template-columns:1.5fr 1fr;gap:16px}
 section{background:rgba(19,19,29,.92);border:1px solid rgba(167,139,250,.3);border-radius:8px;padding:14px;box-shadow:0 12px 30px #0005}
 h1{font-size:21px;margin:0}h2{font-size:17px;margin:0 0 12px;color:#d9ccff}
@@ -104,15 +503,6 @@ pre{white-space:pre-wrap;max-height:230px;overflow:auto;background:#111119;paddi
 @keyframes planner-earth-startround{0%,75%{filter:brightness(500%);box-shadow:none}100%{filter:brightness(100%);box-shadow:inset 0 .5em rgb(255 255 255 / 25%),inset 0 -.5em rgb(0 0 0 / 25%)}}
 @keyframes planner-earth-round1{0%{left:-2em;opacity:1;transform:skewX(0) rotate(0)}30%{left:-6em;opacity:1;transform:skewX(-25deg) rotate(25deg)}31%{left:-6em;opacity:0;transform:skewX(-25deg) rotate(25deg)}35%{left:7em;opacity:0;transform:skewX(25deg) rotate(-25deg)}45%{left:7em;opacity:1;transform:skewX(25deg) rotate(-25deg)}100%{left:-2em;opacity:1;transform:skewX(0) rotate(0)}}
 @keyframes planner-earth-round2{0%{left:5em;opacity:1;transform:skewX(0) rotate(0)}75%{left:-7em;opacity:1;transform:skewX(-25deg) rotate(25deg)}76%{left:-7em;opacity:0;transform:skewX(-25deg) rotate(25deg)}77%{left:8em;opacity:0;transform:skewX(25deg) rotate(-25deg)}80%{left:8em;opacity:1;transform:skewX(25deg) rotate(-25deg)}100%{left:5em;opacity:1;transform:skewX(0) rotate(0)}}
-.planner-demo-login{margin-top:18px;padding:14px;background:#fff;color:#111827;border-radius:.5rem;box-shadow:0 10px 15px -3px #0002,0 4px 6px -2px #0001}
-.planner-demo-login-title{font-size:1.25rem;line-height:1.75rem;font-weight:600;text-align:center;color:#000}
-.planner-login-input-container{position:relative}
-.planner-login-input-container input,.planner-login-submit{outline:none;border:1px solid #e5e7eb;margin:8px 0}
-.planner-login-input-container input{background:#fff;padding:1rem;padding-right:3rem;font-size:.875rem;line-height:1.25rem;width:100%;border-radius:.5rem;box-shadow:0 1px 2px #0000000d}
-.planner-login-input-container span{display:grid;position:absolute;top:0;bottom:0;right:0;padding:0 1rem;place-content:center}
-.planner-login-input-container span svg{color:#9ca3af;width:1rem;height:1rem}
-.planner-login-submit{display:block;padding:.75rem 1.25rem;background:#4f46e5;color:white;font-size:.875rem;line-height:1.25rem;font-weight:500;width:100%;border-radius:.5rem;text-transform:uppercase}
-.planner-login-note{color:#6b7280;font-size:.875rem;line-height:1.25rem;text-align:center}
 @media(max-width:850px){main{grid-template-columns:1fr}#graph{height:400px}}
 </style>
 </head>
@@ -129,7 +519,8 @@ pre{white-space:pre-wrap;max-height:230px;overflow:auto;background:#111119;paddi
     <p>Connecting...</p>
   </div>
 </div>
-<header><h1>Network Cable / Road Planner</h1><span>Prim and Kruskal · local browser interface · <span id="databaseStatus">Connecting to PostgreSQL…</span></span></header>
+<header><h1>Network Cable / Road Planner</h1><span>Prim and Kruskal · local browser interface · <span id="databaseStatus">Connecting to PostgreSQL…</span></span>
+""" + SITE_NAV + r"""</header>
 <main>
 <section>
   <h2>Network graph</h2>
@@ -200,19 +591,7 @@ pre{white-space:pre-wrap;max-height:230px;overflow:auto;background:#111119;paddi
   <h2 style="margin-top:18px">Recent database runs</h2>
   <table><thead><tr><th>Time / algorithm</th><th>Cost</th><th>Nodes / edges</th></tr></thead><tbody id="history"></tbody></table>
   <h2 style="margin-top:18px">Benchmark results</h2><pre id="benchmarkResults">No benchmark run yet.</pre>
-  <form class="planner-demo-login" id="demoLogin">
-    <p class="planner-demo-login-title">Demo sign in</p>
-    <div class="planner-login-input-container">
-      <input placeholder="Enter email" type="email" aria-label="Demo email">
-      <span aria-hidden="true"><svg stroke="currentColor" viewBox="0 0 24 24" fill="none"><path d="M16 12a4 4 0 10-8 0 4 4 0 008 0zm0 0v1.5a2.5 2.5 0 005 0V12a9 9 0 10-9 9m4.5-1.206a8.959 8.959 0 01-4.5 1.207" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></path></svg></span>
-    </div>
-    <div class="planner-login-input-container">
-      <input placeholder="Enter password" type="password" aria-label="Demo password">
-      <span aria-hidden="true"><svg stroke="currentColor" viewBox="0 0 24 24" fill="none"><path d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></path><path d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></path></svg></span>
-    </div>
-    <button class="planner-login-submit" type="submit">Sign in</button>
-    <p class="planner-login-note">Demo only — not connected to authentication.</p>
-  </form>
+  <p class="muted">Your network changes and algorithm runs are saved automatically to your workspace.</p>
 </section>
 </main>
 <script>
@@ -335,10 +714,6 @@ document.getElementById('graphSearch').addEventListener('input',()=>{
   refresh().catch(e=>say(e.message,true));
 });
 api('/api/health').then(()=>{document.getElementById('databaseStatus').textContent='PostgreSQL connected';loadHistory()}).catch(e=>{document.getElementById('databaseStatus').textContent='PostgreSQL unavailable';say(e.message,true)});
-document.getElementById('demoLogin').addEventListener('submit',event=>{
-  event.preventDefault();
-  say('This sign-in form is a visual demo only; authentication is not configured.');
-});
 refresh().catch(e=>say(e.message,true));
 </script>
 </body>
@@ -346,9 +721,13 @@ refresh().catch(e=>say(e.message,true));
 
 
 class PlannerHandler(BaseHTTPRequestHandler):
-    """HTTP API and one-page UI handler."""
+    """HTTP API and multi-page browser interface."""
 
     store: PostgresStore | None = None
+
+    def handle_one_request(self) -> None:
+        self._request_started_at = perf_counter()
+        super().handle_one_request()
 
     def log_message(self, format_string: str, *args: Any) -> None:
         print(f"[planner] {self.address_string()} {format_string % args}")
@@ -358,6 +737,7 @@ class PlannerHandler(BaseHTTPRequestHandler):
         status: int,
         payload: object,
         content_type: str = "application/json",
+        headers: dict[str, str] | None = None,
     ) -> None:
         if content_type == "application/json":
             content = json.dumps(payload).encode("utf-8")
@@ -367,8 +747,29 @@ class PlannerHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", f"{content_type}; charset=utf-8")
         self.send_header("Content-Length", str(len(content)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(content)
+        METRICS.observe_request(
+            self.command,
+            urlparse(self.path).path,
+            status,
+            perf_counter() - self._request_started_at,
+        )
+
+    def _session_email(self) -> str | None:
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return None
+        morsel = cookie.get("planner_session")
+        token = morsel.value if morsel is not None else None
+        return LOGIN_SESSIONS.get_email(token)
+
+    def _redirect(self, location: str) -> None:
+        self._send(302, "", "text/plain", headers={"Location": location})
 
     def _body(self) -> dict[str, Any]:
         try:
@@ -388,7 +789,19 @@ class PlannerHandler(BaseHTTPRequestHandler):
             raise RuntimeError("PostgreSQL is not configured.")
         return store
 
+    @staticmethod
+    def _load_graph(store: PostgresStore) -> Graph:
+        graph = store.load_graph()
+        METRICS.set_graph_size(graph.node_count, graph.edge_count)
+        return graph
+
+    @staticmethod
+    def _save_graph(store: PostgresStore, graph: Graph) -> None:
+        store.save_graph(graph)
+        METRICS.set_graph_size(graph.node_count, graph.edge_count)
+
     def _database_error(self, error: Exception) -> None:
+        METRICS.set_database_up(False)
         print(f"[planner] Database request failed: {error}", file=sys.stderr)
         self._send(
             503,
@@ -419,6 +832,7 @@ class PlannerHandler(BaseHTTPRequestHandler):
         )
         savings, savings_percent = savings_report(graph, result.total_cost)
         run_id = store.record_run(algorithm, graph, result, start_node)
+        METRICS.record_algorithm(algorithm)
         return {
             "run_id": run_id,
             "algorithm": algorithm,
@@ -444,22 +858,44 @@ class PlannerHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         try:
-            if parsed.path == "/":
-                self._send(200, PAGE, "text/html")
-            elif parsed.path == "/api/health":
+            path = parsed.path
+            email = self._session_email()
+            if path == "/metrics":
+                self._send(200, METRICS.render(), "text/plain; version=0.0.4")
+            elif path == "/api/health":
                 self._store().ping()
+                METRICS.set_database_up(True)
                 self._send(200, {"database": "connected"})
-            elif parsed.path == "/api/graph":
-                self._send(200, graph_to_dict(self._store().load_graph()))
-            elif parsed.path == "/api/export/csv":
+            elif path in {"/", "/login"}:
+                if email is not None:
+                    self._redirect("/dashboard")
+                else:
+                    self._send(200, LOGIN_PAGE, "text/html")
+            elif path == "/api/session":
+                if email is None:
+                    self._send(401, {"error": "Sign in to access your workspace."})
+                else:
+                    self._send(200, {"authenticated": True, "email": email})
+            elif path in STATIC_PAGES or path == "/planner":
+                if email is None:
+                    self._redirect("/login")
+                elif path == "/planner":
+                    self._send(200, PAGE, "text/html")
+                else:
+                    self._send(200, STATIC_PAGES[path], "text/html")
+            elif path == "/api/graph" and email is not None:
+                self._send(200, graph_to_dict(self._load_graph(self._store())))
+            elif path == "/api/export/csv" and email is not None:
                 self._send(
                     200,
-                    graph_to_csv(self._store().load_graph()),
+                    graph_to_csv(self._load_graph(self._store())),
                     "text/csv",
                 )
-            elif parsed.path == "/api/history":
+            elif path == "/api/history" and email is not None:
                 values = parse_qs(parsed.query).get("limit", ["20"])
                 self._send(200, self._store().recent_runs(int(values[0])))
+            elif path in {"/api/graph", "/api/export/csv", "/api/history"}:
+                self._send(401, {"error": "Sign in to access your workspace."})
             else:
                 self._send(404, {"error": "Not found."})
         except (ValueError, TypeError) as error:
@@ -470,10 +906,59 @@ class PlannerHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         try:
+            if path == "/api/login":
+                body = self._body()
+                supplied_email = body.get("email")
+                supplied_password = body.get("password")
+                email = supplied_email.strip().casefold() if isinstance(supplied_email, str) else ""
+                password = supplied_password if isinstance(supplied_password, str) else ""
+                email_matches = hmac.compare_digest(
+                    email, DEMO_LOGIN_EMAIL.strip().casefold()
+                )
+                password_matches = hmac.compare_digest(
+                    password, DEMO_LOGIN_PASSWORD
+                )
+                if not email_matches or not password_matches:
+                    self._send(401, {"error": "Email or password is incorrect."})
+                    return
+                token = LOGIN_SESSIONS.create(DEMO_LOGIN_EMAIL)
+                self._send(
+                    200,
+                    {"authenticated": True, "email": DEMO_LOGIN_EMAIL},
+                    headers={
+                        "Set-Cookie": (
+                            f"planner_session={token}; Path=/; HttpOnly; "
+                            f"SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}"
+                        )
+                    },
+                )
+                return
+            if path == "/api/logout":
+                cookie = SimpleCookie()
+                try:
+                    cookie.load(self.headers.get("Cookie", ""))
+                except CookieError:
+                    pass
+                morsel = cookie.get("planner_session")
+                LOGIN_SESSIONS.revoke(morsel.value if morsel is not None else None)
+                self._send(
+                    200,
+                    {"authenticated": False},
+                    headers={
+                        "Set-Cookie": (
+                            "planner_session=; Path=/; HttpOnly; SameSite=Lax; "
+                            "Max-Age=0"
+                        )
+                    },
+                )
+                return
+            if self._session_email() is None:
+                self._send(401, {"error": "Sign in to access your workspace."})
+                return
             body = self._body()
             store = self._store()
             if path == "/api/node":
-                graph = store.load_graph()
+                graph = self._load_graph(store)
                 graph.add_node(
                     Node(
                         str(body["name"]),
@@ -481,10 +966,10 @@ class PlannerHandler(BaseHTTPRequestHandler):
                         float(body.get("y", 0)),
                     )
                 )
-                store.save_graph(graph)
+                self._save_graph(store, graph)
                 self._send(201, {"ok": True})
             elif path == "/api/edge":
-                graph = store.load_graph()
+                graph = self._load_graph(store)
                 edge = graph.add_edge(
                     str(body["source"]),
                     str(body["target"]),
@@ -492,34 +977,34 @@ class PlannerHandler(BaseHTTPRequestHandler):
                     bool(body.get("blocked", False)),
                     float(body.get("penalty_multiplier", 1)),
                 )
-                store.save_graph(graph)
+                self._save_graph(store, graph)
                 self._send(
                     201,
                     {"ok": True, "weight": edge.effective_weight},
                 )
             elif path == "/api/remove-node":
-                graph = store.load_graph()
+                graph = self._load_graph(store)
                 graph.remove_node(str(body["name"]))
-                store.save_graph(graph)
+                self._save_graph(store, graph)
                 self._send(200, {"ok": True})
             elif path == "/api/remove-edge":
-                graph = store.load_graph()
+                graph = self._load_graph(store)
                 graph.remove_edge(str(body["source"]), str(body["target"]))
-                store.save_graph(graph)
+                self._save_graph(store, graph)
                 self._send(200, {"ok": True})
             elif path == "/api/sample":
                 sample = Path(__file__).parent / "data" / "samples" / "clrs.json"
-                store.save_graph(load_json(sample))
+                self._save_graph(store, load_json(sample))
                 self._send(200, {"ok": True})
             elif path == "/api/graph/import":
                 graph = graph_from_dict(body.get("graph"))
-                store.save_graph(graph)
+                self._save_graph(store, graph)
                 self._send(200, {"ok": True})
             elif path == "/api/graph/import-csv":
                 csv_content = body.get("csv")
                 if not isinstance(csv_content, str):
                     raise ValueError("CSV import must provide text content.")
-                store.save_graph(graph_from_csv(csv_content))
+                self._save_graph(store, graph_from_csv(csv_content))
                 self._send(200, {"ok": True})
             elif path == "/api/random":
                 node_count = int(body.get("node_count", 10))
@@ -535,10 +1020,10 @@ class PlannerHandler(BaseHTTPRequestHandler):
                     ensure_connected=bool(body.get("ensure_connected", True)),
                     seed=body.get("seed"),
                 )
-                store.save_graph(graph)
+                self._save_graph(store, graph)
                 self._send(200, {"ok": True, "node_count": graph.node_count})
             elif path == "/api/run":
-                graph = store.load_graph()
+                graph = self._load_graph(store)
                 algorithm = str(body.get("algorithm", "")).lower()
                 if algorithm == "kruskal":
                     result = Kruskal().run(graph)
@@ -563,7 +1048,7 @@ class PlannerHandler(BaseHTTPRequestHandler):
                     ),
                 )
             elif path == "/api/compare":
-                graph = store.load_graph()
+                graph = self._load_graph(store)
                 start = body.get("start") or None
                 domain = str(body.get("domain", "cable"))
                 rate = float(body.get("cost_per_unit", 100))
@@ -607,6 +1092,9 @@ def main() -> None:
         store.initialize()
         sample = Path(__file__).parent / "data" / "samples" / "clrs.json"
         store.seed_graph_if_uninitialized(load_json(sample))
+        METRICS.set_database_up(True)
+        graph = store.load_graph()
+        METRICS.set_graph_size(graph.node_count, graph.edge_count)
     except psycopg.Error as error:
         print(
             "PostgreSQL is unavailable. Start it with `docker compose up -d db` "
@@ -617,6 +1105,7 @@ def main() -> None:
     PlannerHandler.store = store
     server = ThreadingHTTPServer((HOST, PORT), PlannerHandler)
     print(f"Network Cable / Road Planner available at http://{HOST}:{PORT}")
+    print(f"Prometheus metrics available at http://{HOST}:{PORT}/metrics")
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()

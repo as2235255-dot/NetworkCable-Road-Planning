@@ -23,6 +23,11 @@
 ```mermaid
 flowchart LR
   U[User] --> UI[Tkinter Presentation]
+  U --> WEB[Browser pages]
+  WEB --> API[Python HTTP API]
+  API --> PG[(PostgreSQL)]
+  API --> PROM[Prometheus metrics endpoint]
+  PROM --> MON[Prometheus scraper]
   UI --> CTRL[Controller / Validation]
   CTRL --> CORE[Graph / Algorithms / Generator]
   CTRL --> ANALYSIS[Metrics / Benchmark]

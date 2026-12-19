@@ -33,6 +33,15 @@
 - [ ] Speed slider changes the delay.
 
 ## Browser and PostgreSQL
+- [ ] `docker compose up --build -d` starts healthy PostgreSQL, web app, and Prometheus services.
+- [ ] A signed-out visitor is sent to the login entrance before viewing planner pages or data APIs.
+- [ ] The configured demo account can sign in; invalid credentials are rejected.
+- [ ] Signing in opens the personalized workspace; signing out revokes access.
+- [ ] Home, Planner, Dashboard, Run History, About, API Reference, and Monitoring pages load.
+- [ ] Dashboard shows the PostgreSQL status and active graph counts.
+- [ ] Run History displays runs persisted by the planner.
+- [ ] `/metrics` returns Prometheus text-format request, algorithm, graph, and database metrics.
+- [ ] Prometheus at `http://127.0.0.1:9090` reports the `network-planner` target as UP.
 - [ ] `docker compose up -d db` starts a healthy PostgreSQL container on loopback.
 - [ ] `python web_app.py` shows PostgreSQL as connected.
 - [ ] Adding/removing nodes and edges persists after reloading the browser page.

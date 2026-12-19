@@ -27,6 +27,8 @@ history, benchmarking, and educational step logs.
 ```text
 mst-planner/
   main.py
+  web_app.py
+  Dockerfile compose.yaml prometheus.yml
   core/
     graph.py generator.py kruskal.py prim.py union_find.py
   analysis/
@@ -55,28 +57,52 @@ For a headless console demonstration:
 python main.py --console
 ```
 
-For a local browser-based interface (also suitable for headless workspaces):
+For the complete local website, PostgreSQL, and Prometheus stack:
+
+```bash
+docker compose up --build -d
+```
+
+Open `http://localhost:18765` for the sign-in entrance and user workspace,
+`http://localhost:19090` for Prometheus, or `http://localhost:18765/metrics` for
+the raw scrape output. The site includes Planner, Dashboard, Run History, About,
+API Reference, and Monitoring pages. The browser app uses the same graph and
+MST implementations as the desktop GUI.
+
+Docker Compose publishes app and monitoring ports on localhost only. Compose
+uses port 18765 by default to avoid colliding with the standalone Python server
+on port 8765; override `PLANNER_PORT` or `PROMETHEUS_PORT` if needed.
+
+Local demo credentials are `demo@planner.local` / `planner-demo`. Set
+`DEMO_LOGIN_EMAIL` and `DEMO_LOGIN_PASSWORD` to override them. The demo login
+uses expiring in-memory sessions; accounts share the same planner workspace.
+It is for localhost demonstrations, not production authentication.
+
+PostgreSQL stores the current graph and every algorithm run in a named Docker
+volume; Prometheus keeps seven days of metrics in a second named volume. Stop
+the services with `docker compose down`; data is preserved. To delete all
+stored data, use `docker compose down -v`.
+
+The database listens only on `127.0.0.1:5433`. The development-only default
+password in `compose.yaml` is `planner_dev_only`; configure
+`POSTGRES_PASSWORD` for a non-demo deployment. The schema is initialized
+automatically when the browser server starts. Prometheus scrapes request
+counts/latency, algorithm runs, graph size, and PostgreSQL availability.
+
+To run only PostgreSQL and use the Python server directly:
 
 ```bash
 docker compose up -d db
 python web_app.py
 ```
 
-Then open `http://127.0.0.1:8765`. The server binds to loopback only and uses
-the same core graph and MST implementations as the desktop GUI. PostgreSQL
-stores graph edits and every algorithm run in a named Docker volume. Stop the
-database with `docker compose down`; the volume preserves your data. To delete
-all stored data, use `docker compose down -v`.
-
-The local database listens only on `127.0.0.1:5433`. The development-only
-default password in `compose.yaml` is `planner_dev_only`; change both
-`POSTGRES_PASSWORD` and `DATABASE_URL` for a non-demo deployment. The schema
-is initialized automatically when the browser server starts.
-
-The PostgreSQL tables are `planner_nodes`, `planner_edges`, and `planner_runs`.
-The browser UI supports creating/removing nodes and edges, domain-cost inputs,
-Prim/Kruskal runs and comparison, random graphs, JSON/CSV import/export,
-benchmarking, and persisted run history.
+In this mode, open `http://localhost:8765`; Prometheus is not started. The
+PostgreSQL tables are `planner_nodes`, `planner_edges`, and `planner_runs`.
+When using a custom database password in host mode, set `DATABASE_URL` to the
+matching local PostgreSQL connection string before starting `web_app.py`.
+The planner supports graph editing, domain-cost inputs, Prim/Kruskal runs and
+comparison, random graphs, JSON/CSV import/export, benchmarking, and persisted
+run history.
 
 Run tests:
 
