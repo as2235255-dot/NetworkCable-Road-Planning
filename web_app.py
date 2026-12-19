@@ -6,6 +6,8 @@ The desktop Tkinter interface remains available via ``python main.py``.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hmac
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,15 +42,32 @@ SESSION_TTL_SECONDS = 8 * 60 * 60
 
 
 class DemoLoginSessions:
-    """Keep short-lived local demo sessions in memory."""
+    """Keep local sessions in memory or use signed cookies across serverless workers."""
 
-    def __init__(self) -> None:
+    def __init__(self, secret: str | None = None) -> None:
         self._lock = Lock()
         self._sessions: dict[str, tuple[str, float]] = {}
+        self._secret = secret
+
+    def set_secret(self, secret: str) -> None:
+        """Enable stateless, signed sessions for serverless deployments."""
+        with self._lock:
+            self._secret = secret
+            self._sessions.clear()
 
     def create(self, email: str) -> str:
-        token = secrets.token_urlsafe(32)
         expires_at = time.time() + SESSION_TTL_SECONDS
+        if self._secret is not None:
+            payload = (
+                f"{email}\n{int(expires_at)}\n{secrets.token_urlsafe(16)}".encode()
+            )
+            encoded = base64.urlsafe_b64encode(payload).rstrip(b"=").decode()
+            signature = hmac.new(
+                self._secret.encode(), encoded.encode(), "sha256"
+            ).hexdigest()
+            return f"{encoded}.{signature}"
+
+        token = secrets.token_urlsafe(32)
         with self._lock:
             self._sessions = {
                 session: data
@@ -61,6 +80,24 @@ class DemoLoginSessions:
     def get_email(self, token: str | None) -> str | None:
         if token is None:
             return None
+        if self._secret is not None:
+            try:
+                encoded, signature = token.split(".", 1)
+                expected = hmac.new(
+                    self._secret.encode(), encoded.encode(), "sha256"
+                ).hexdigest()
+                if not hmac.compare_digest(signature, expected):
+                    return None
+                payload = base64.urlsafe_b64decode(
+                    encoded + "=" * (-len(encoded) % 4)
+                ).decode()
+                email, expires_at, nonce = payload.split("\n", 2)
+                if not email or not nonce or int(expires_at) <= time.time():
+                    return None
+                return email
+            except (ValueError, UnicodeDecodeError, binascii.Error):
+                return None
+
         with self._lock:
             session = self._sessions.get(token)
             if session is None:
@@ -807,8 +844,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
             503,
             {
                 "error": (
-                    "PostgreSQL is unavailable. Start the database with "
-                    "`docker compose up -d db` and retry."
+                    "PostgreSQL is unavailable. Check DATABASE_URL and the "
+                    "database provider, then retry."
                 )
             },
         )
@@ -929,6 +966,7 @@ class PlannerHandler(BaseHTTPRequestHandler):
                         "Set-Cookie": (
                             f"planner_session={token}; Path=/; HttpOnly; "
                             f"SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}"
+                            f"{'; Secure' if os.getenv('VERCEL') == '1' else ''}"
                         )
                     },
                 )
@@ -1085,16 +1123,23 @@ class PlannerHandler(BaseHTTPRequestHandler):
             self._database_error(error)
 
 
+def initialize_store(database_url: str | None = None) -> PostgresStore:
+    """Initialize PostgreSQL and seed the sample graph only on first deployment."""
+    store = PostgresStore(database_url)
+    store.initialize()
+    sample = Path(__file__).parent / "data" / "samples" / "clrs.json"
+    store.seed_graph_if_uninitialized(load_json(sample))
+    METRICS.set_database_up(True)
+    graph = store.load_graph()
+    METRICS.set_graph_size(graph.node_count, graph.edge_count)
+    PlannerHandler.store = store
+    return store
+
+
 def main() -> None:
     """Initialize PostgreSQL then serve the browser UI on loopback only."""
-    store = PostgresStore(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
     try:
-        store.initialize()
-        sample = Path(__file__).parent / "data" / "samples" / "clrs.json"
-        store.seed_graph_if_uninitialized(load_json(sample))
-        METRICS.set_database_up(True)
-        graph = store.load_graph()
-        METRICS.set_graph_size(graph.node_count, graph.edge_count)
+        initialize_store(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
     except psycopg.Error as error:
         print(
             "PostgreSQL is unavailable. Start it with `docker compose up -d db` "
@@ -1102,7 +1147,6 @@ def main() -> None:
             file=sys.stderr,
         )
         raise SystemExit(1) from error
-    PlannerHandler.store = store
     server = ThreadingHTTPServer((HOST, PORT), PlannerHandler)
     print(f"Network Cable / Road Planner available at http://{HOST}:{PORT}")
     print(f"Prometheus metrics available at http://{HOST}:{PORT}/metrics")

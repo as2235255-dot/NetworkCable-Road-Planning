@@ -1,6 +1,7 @@
 import json
 from collections.abc import Iterator
 from http.server import ThreadingHTTPServer
+from io import BytesIO
 from threading import Thread
 from http.cookiejar import CookieJar
 from urllib.error import HTTPError
@@ -15,7 +16,14 @@ import pytest
 
 from core.algorithms import AlgorithmResult
 from core.graph import Graph, Node
-from web_app import DEMO_LOGIN_EMAIL, DEMO_LOGIN_PASSWORD, METRICS, PlannerHandler
+from main import application as vercel_app
+from web_app import (
+    DEMO_LOGIN_EMAIL,
+    DEMO_LOGIN_PASSWORD,
+    METRICS,
+    DemoLoginSessions,
+    PlannerHandler,
+)
 
 
 class FakeStore:
@@ -173,3 +181,61 @@ def test_algorithm_api_persists_run_and_updates_metrics(web_server: str) -> None
 
     metrics = METRICS.render()
     assert 'planner_algorithm_runs_total{algorithm="Kruskal"}' in metrics
+
+
+def test_signed_sessions_work_across_workers_and_reject_tampering() -> None:
+    first_worker = DemoLoginSessions("a" * 32)
+    second_worker = DemoLoginSessions("a" * 32)
+
+    token = first_worker.create("planner@example.com")
+
+    assert second_worker.get_email(token) == "planner@example.com"
+    assert second_worker.get_email(token + "tampered") is None
+
+
+def test_vercel_wsgi_entrypoint_serves_login_and_authenticated_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(PlannerHandler, "store", FakeStore())
+
+    def request(path: str, method: str = "GET", body: bytes = b"", cookie: str = ""):
+        environ = {
+            "REQUEST_METHOD": method,
+            "PATH_INFO": path,
+            "QUERY_STRING": "",
+            "CONTENT_LENGTH": str(len(body)),
+            "CONTENT_TYPE": "application/json",
+            "HTTP_COOKIE": cookie,
+            "wsgi.input": BytesIO(body),
+        }
+        status = ""
+        headers: list[tuple[str, str]] = []
+
+        def start_response(
+            response_status: str, response_headers: list[tuple[str, str]]
+        ) -> None:
+            nonlocal status, headers
+            status = response_status
+            headers = response_headers
+
+        response_body = b"".join(vercel_app(environ, start_response))
+        return status, headers, response_body
+
+    login_status, login_headers, _ = request(
+        "/api/login",
+        "POST",
+        json.dumps(
+            {"email": DEMO_LOGIN_EMAIL, "password": DEMO_LOGIN_PASSWORD}
+        ).encode(),
+    )
+    cookie_header = next(
+        value
+        for name, value in login_headers
+        if name == "Set-Cookie"
+    )
+    cookie = cookie_header.split(";", 1)[0]
+
+    planner_status, _, planner_body = request("/planner", cookie=cookie)
+    assert login_status.startswith("200 ")
+    assert planner_status.startswith("200 ")
+    assert b"Network Cable / Road Planner" in planner_body

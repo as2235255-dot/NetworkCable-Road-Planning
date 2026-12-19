@@ -10,6 +10,13 @@ from core.kruskal import Kruskal
 from core.prim import Prim
 
 
+def application(environ, start_response):
+    """Expose the Vercel WSGI app when Vercel selects this entry point."""
+    from app import app as vercel_app
+
+    return vercel_app(environ, start_response)
+
+
 def build_clrs_graph() -> Graph:
     """Return the standard nine-vertex CLRS weighted graph (MST cost 37)."""
     graph = Graph(Node(name) for name in "abcdefghi")

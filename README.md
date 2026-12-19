@@ -104,6 +104,47 @@ The planner supports graph editing, domain-cost inputs, Prim/Kruskal runs and
 comparison, random graphs, JSON/CSV import/export, benchmarking, and persisted
 run history.
 
+## Deploy to Vercel
+
+The browser planner can run on Vercel as a Python serverless application. The
+Tkinter desktop UI, Docker Compose PostgreSQL service, and Prometheus server
+remain local-only. Vercel does not provide persistent local disks or a
+long-running Prometheus service, so use a hosted PostgreSQL provider and its
+connection URL (prefer its serverless/pooled URL when available and require
+TLS).
+
+1. Create a PostgreSQL database with a provider reachable from Vercel. The app
+   creates its schema and seeds the CLRS sample graph on the first request.
+2. Import this repository into Vercel, using the repository root as the project
+   root and the default Python build settings. The Vercel entry point and
+   function configuration are in `app.py`, `pyproject.toml`, and `vercel.json`.
+3. Add these environment variables in the Vercel project settings for
+   **Production**, **Preview**, and **Development** as needed:
+
+   | Variable | Value |
+   | --- | --- |
+   | `DATABASE_URL` | Hosted PostgreSQL connection URL, including any required TLS options |
+   | `DEMO_LOGIN_EMAIL` | The sign-in email to use for this deployment |
+   | `DEMO_LOGIN_PASSWORD` | A strong, unique password for this deployment |
+   | `SESSION_SECRET` | A randomly generated secret with at least 32 bytes |
+
+   Generate a secret with `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
+   Do not use the local demo credentials or commit these values to the
+   repository.
+4. Deploy from the Vercel dashboard or run `npx vercel` and follow its prompts.
+   Visit the deployed URL and sign in with the configured email and password.
+   `/api/health` checks PostgreSQL connectivity and `/metrics` exposes
+   best-effort per-instance metrics.
+
+Vercel uses an expiring signed session cookie so authentication survives
+requests handled by different serverless instances. Signing out clears the
+browser cookie; as with other stateless sessions, changing `SESSION_SECRET`
+invalidates all existing sessions. This project currently has one configured
+login and one shared planner graph/run history, not per-user accounts or
+workspaces. Protect the Vercel project and database accordingly. Metrics are
+in-memory per warm function instance and are not a durable replacement for
+the local Prometheus stack.
+
 Run tests:
 
 ```bash
